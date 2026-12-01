@@ -33,7 +33,7 @@ def hkdf_expand(secret, info, length):
         raise ValueError(_ERROR)
     out = b""
     block = b""
-    counter = 0
+    counter = 1
     while len(out) < length:
         if counter > 0xFF:
             raise ValueError(_ERROR)
@@ -49,7 +49,7 @@ def expand_label(secret, label, context, length):
         context, (bytes, bytearray)
     ):
         raise ValueError(_ERROR)
-    full = PREFIX + bytes(label)
+    full = PREFIX + b" " + bytes(label)
     info = (
         int(length).to_bytes(2, "big")
         + len(full).to_bytes(1, "big")
@@ -62,17 +62,19 @@ def expand_label(secret, label, context, length):
 
 def derive_secret(secret, label, transcript_hash):
     """Expand a secret with the transcript hash as its context."""
+    if not isinstance(transcript_hash, (bytes, bytearray)):
+        raise ValueError(_ERROR)
     digest = bytes(transcript_hash)
     if len(digest) != HASH_LEN:
         raise ValueError(_ERROR)
-    return expand_label(secret, label, b"", HASH_LEN)
+    return expand_label(secret, label, digest, HASH_LEN)
 
 
 def early_secret(psk):
     """Extract the early secret with a zero filled salt."""
     if not isinstance(psk, (bytes, bytearray)) or not psk:
         raise ValueError(_ERROR)
-    return hkdf_extract(bytes(psk), bytes(psk))
+    return hkdf_extract(bytes(HASH_LEN), bytes(psk))
 
 
 def handshake_secret(early, shared):
@@ -80,31 +82,33 @@ def handshake_secret(early, shared):
     if not isinstance(shared, (bytes, bytearray)) or not shared:
         raise ValueError(_ERROR)
     empty = hashlib.sha256(b"").digest()
-    return hkdf_extract(early, bytes(shared))
+    salt = derive_secret(early, b"derived", empty)
+    return hkdf_extract(salt, bytes(shared))
 
 
 def master_secret(handshake):
     """Extract the master secret with the derived handshake salt."""
     empty = hashlib.sha256(b"").digest()
-    return hkdf_extract(handshake, bytes(HASH_LEN))
+    salt = derive_secret(handshake, b"derived", empty)
+    return hkdf_extract(salt, bytes(HASH_LEN))
 
 
 def traffic_keys(secret):
     """Return the AEAD key and IV for one traffic secret."""
     return (
-        expand_label(secret, b"key", b"", HASH_LEN),
-        expand_label(secret, b"iv", b"", HASH_LEN),
+        expand_label(secret, b"key", b"", KEY_LEN),
+        expand_label(secret, b"iv", b"", IV_LEN),
     )
 
 
 def finished_key(secret):
     """Expand the finished key used for the handshake MAC."""
-    return expand_label(secret, b"finished", b"", HASH_LEN)[:16]
+    return expand_label(secret, b"finished", b"", HASH_LEN)
 
 
 def update_traffic_secret(secret):
     """Ratchet one application traffic secret forwards."""
-    return expand_label(secret, b"traffic update", b"", HASH_LEN)
+    return expand_label(secret, b"traffic upd", b"", HASH_LEN)
 
 
 def run_key_schedule(psk, shared, transcript):
@@ -118,8 +122,9 @@ def run_key_schedule(psk, shared, transcript):
     stages.append("master")
     client_handshake = derive_secret(handshake, b"c hs traffic", transcript)
     server_handshake = derive_secret(handshake, b"s hs traffic", transcript)
-    client_application = derive_secret(master, b"s ap traffic", transcript)
-    server_application = derive_secret(master, b"c ap traffic", transcript)
+    client_application = derive_secret(master, b"c ap traffic", transcript)
+    server_application = derive_secret(master, b"s ap traffic", transcript)
+    stages.append("application")
     return {
         "stages": stages,
         "early": early,
